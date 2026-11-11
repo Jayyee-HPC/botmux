@@ -254,6 +254,9 @@ import {
 import { getPendingGrantLimits, _resetForTest as _resetGrantPending } from '../src/im/lark/grant-pending.js';
 import { localeForBot, t } from '../src/i18n/index.js';
 import { hasTriggeredMessage } from '../src/services/triggered-message-store.js';
+import { _resetCacheForTest as _resetTriggeredMessagesForTest } from '../src/services/triggered-message-store.js';
+import { _resetCacheForTest as _resetSeenMessagesForTest } from '../src/services/seen-message-store.js';
+import { _resetReverifyForTest } from '../src/im/lark/mention-reverify.js';
 import { logger } from '../src/utils/logger.js';
 import { config } from '../src/config.js';
 import { __resetPeerCrossRefCacheForTest } from '../src/services/peer-cross-ref-store.js';
@@ -14397,5 +14400,558 @@ describe('im.message.receive_v1 — /dash 内置免@ 控制命令', () => {
     expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
     const ctx = handlers.handleNewTopic.mock.calls[0][1];
     expect(ctx.commandTrigger).toBeUndefined();
+  });
+});
+
+// ─── Real-store per-chat substitute toggle gate ─────────────────────────────
+// These cases intentionally do NOT use the fixed mock: they point the real
+// substitute-chat-toggle-store at a temp data dir (the node:fs mock above
+// passes that prefix through) and prove the dispatcher honours the actual
+// persisted state, including the generic never/solo relax paths.
+describe('substitute per-chat off — real store routing gate', () => {
+  let tmpDir: string;
+  let prevDataDir: string;
+
+  beforeEach(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'botmux-subst-e2e-'));
+    prevDataDir = config.session.dataDir;
+    (config.session as any).dataDir = tmpDir;
+    useRealSubstituteStore.value = true;
+    capturedHandlers = {};
+    __resetAnchorQueues();
+    __resetEventClaimsForTest();
+    _resetGrantPending();
+  });
+
+  afterEach(() => {
+    useRealSubstituteStore.value = false;
+    (config.session as any).dataDir = prevDataDir;
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('drops @target messages while off and restores them when on, even under never + solo relax', async () => {
+    const chatId = 'chat-subst-real-store';
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID],
+      regularGroupReplyMode: 'new-topic',
+      regularGroupMentionMode: 'never',
+      soloGroupMentionBypass: true,
+      substituteMode: {
+        enabled: true,
+        targets: [{ userId: 'u_sub', name: 'Sub Person' }],
+        disclosure: 'prefix',
+      },
+    });
+    const handlers = makeHandlers();
+    mockGetChatMode.mockResolvedValue('group');
+    mockGetChatInfo.mockResolvedValue({ userCount: 1, botCount: 1 });
+    handlers.isSessionOwner.mockReturnValue(true);
+    startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
+
+    const fireTargetMessage = async (messageId: string) => {
+      const event = makeUserMessageEvent({
+        senderOpenId: USER_OPEN_ID,
+        content: JSON.stringify({ text: '@Sub Person help with this' }),
+        messageId,
+        chatId,
+        chatType: 'group',
+        mentions: [{ key: '@_sub', name: 'Sub Person', id: { user_id: 'u_sub' } }],
+      });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+    };
+
+    // The dispatcher test file mocks node:fs for unrelated paths; seed the real
+    // store file in the carve-out temp dir and let the real store read it.
+    // Real-store WRITE is covered by card-handler-substitute-toggle.test.ts.
+    const seedStore = (enabled: boolean) => {
+      writeFileSync(
+        join(tmpDir, 'substitute-chat-toggles.json'),
+        JSON.stringify({ disabled: enabled ? {} : { [MY_APP_ID]: [chatId] } }),
+      );
+      expect(isSubstituteEnabledForChat(MY_APP_ID, chatId)).toBe(enabled);
+    };
+
+    seedStore(true);
+    await fireTargetMessage('msg-subst-real-on-1');
+    expect(handlers.handleNewTopic.mock.calls.length + handlers.handleThreadReply.mock.calls.length)
+      .toBeGreaterThan(0);
+    handlers.handleNewTopic.mockClear();
+    handlers.handleThreadReply.mockClear();
+
+    seedStore(false);
+    await fireTargetMessage('msg-subst-real-off');
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+
+    seedStore(true);
+    await fireTargetMessage('msg-subst-real-on-2');
+    expect(handlers.handleNewTopic.mock.calls.length + handlers.handleThreadReply.mock.calls.length)
+      .toBeGreaterThan(0);
+
+    // A direct @bot message is never affected by the substitute gate.
+    handlers.handleNewTopic.mockClear();
+    handlers.handleThreadReply.mockClear();
+    seedStore(false);
+    const direct = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: `@BotA <at user_id="${MY_OPEN_ID}">BotA</at> help` }),
+      messageId: 'msg-subst-real-direct',
+      chatId,
+      chatType: 'group',
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    });
+    await capturedHandlers['im.message.receive_v1'](direct);
+    await flushEventWork();
+    expect(handlers.handleNewTopic.mock.calls.length + handlers.handleThreadReply.mock.calls.length).toBeGreaterThan(0);
+  });
+});
+
+// ─── Real ACK wrapper: actual timeout state ───────────────────────────────
+describe('card action ACK timeout state', () => {
+  beforeEach(() => {
+    capturedHandlers = {};
+    __resetAnchorQueues();
+    __resetEventClaimsForTest();
+    _resetGrantPending();
+    mockSendUserMessage.mockClear();
+  });
+
+  function click(messageId: string): any {
+    return {
+      action: { value: { action: 'toggle_substitute', root_id: 'om_root_slow', session_id: 'sess-slow' } },
+      operator: { open_id: USER_OPEN_ID },
+      context: { open_message_id: messageId },
+    };
+  }
+
+  it('passes timedOut=true and sends exactly one visible notice after the real ACK deadline', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], cardActionAckTimeoutMs: 500 });
+    const handlers = makeHandlers();
+    startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
+    handlers.handleCardAction.mockImplementation(async () => {
+      await new Promise(resolve => setTimeout(resolve, 650));
+      return {
+        toast: { type: 'warning', content: 'slow warning' },
+        afterAck: async (timedOut?: boolean) => {
+          if (timedOut) mockSendUserMessage(MY_APP_ID, USER_OPEN_ID, 'slow warning', 'text');
+        },
+      };
+    });
+
+    const result = await capturedHandlers['card.action.trigger'](click('om_slow_card'));
+
+    expect(result).toEqual({ toast: expect.objectContaining({ type: 'info' }) });
+    await new Promise(resolve => setTimeout(resolve, 250));
+    expect(mockSendUserMessage).toHaveBeenCalledTimes(1);
+    expect(mockSendUserMessage).toHaveBeenCalledWith(MY_APP_ID, USER_OPEN_ID, 'slow warning', 'text');
+  });
+
+  it('passes timedOut=false and does not duplicate a fast toast as a notice', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], cardActionAckTimeoutMs: 500 });
+    const handlers = makeHandlers();
+    startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
+    handlers.handleCardAction.mockResolvedValue({
+      toast: { type: 'warning', content: 'fast warning' },
+      afterAck: async (timedOut?: boolean) => {
+        if (timedOut) mockSendUserMessage(MY_APP_ID, USER_OPEN_ID, 'fast warning', 'text');
+      },
+    });
+
+    const result = await capturedHandlers['card.action.trigger'](click('om_fast_card'));
+
+    expect(result).toEqual({ toast: { type: 'warning', content: 'fast warning' } });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(mockSendUserMessage).not.toHaveBeenCalled();
+  });
+});
+
+// ─── Real handler → real store → real dispatcher closed loop ───────────────
+describe('substitute toggle real handler/store/dispatcher chain', () => {
+  let tmpDir: string;
+  let prevDataDir: string;
+
+  beforeEach(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'botmux-subst-e2e-chain-'));
+    prevDataDir = config.session.dataDir;
+    (config.session as any).dataDir = tmpDir;
+    useRealSubstituteStore.value = true;
+    capturedHandlers = {};
+    __resetAnchorQueues();
+    __resetEventClaimsForTest();
+    _resetGrantPending();
+    mockGetMessageDetail.mockResolvedValue({ items: [{ chat_id: 'chat-subst-chain' }] });
+    mockGetChatModeStrict.mockResolvedValue('group');
+    mockGetCachedChatModeStrict.mockReturnValue('group');
+  });
+
+  afterEach(() => {
+    useRealSubstituteStore.value = false;
+    (config.session as any).dataDir = prevDataDir;
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('a real button click turns the real dispatcher off and back on, with other chats isolated', async () => {
+    const chatId = 'chat-subst-chain';
+    const otherChatId = 'chat-subst-other';
+    const rootId = 'om_subst_chain_root';
+    const cardId = 'om_subst_chain_card';
+    const sid = 'sess-subst-chain';
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID],
+      regularGroupReplyMode: 'new-topic',
+      regularGroupMentionMode: 'never',
+      soloGroupMentionBypass: true,
+      substituteMode: {
+        enabled: true,
+        targets: [{ userId: 'u_sub', name: 'Sub Person' }],
+        disclosure: 'prefix',
+      },
+    });
+    const handlers = makeHandlers();
+    const { handleCardAction } = await import('../src/im/lark/card-handler.js');
+    const { sessionKey } = await import('../src/core/types.js');
+    const ds: any = {
+      session: {
+        sessionId: sid,
+        chatId,
+        rootMessageId: rootId,
+        title: 'substitute chain',
+        status: 'active',
+        createdAt: new Date().toISOString(),
+        scope: 'thread',
+        chatType: 'group',
+        larkAppId: MY_APP_ID,
+        ownerOpenId: USER_OPEN_ID,
+        workingDir: '/tmp',
+        cliId: 'claude-code',
+      },
+      worker: { killed: false },
+      workerPort: null,
+      workerToken: null,
+      larkAppId: MY_APP_ID,
+      chatId,
+      chatType: 'group',
+      scope: 'thread',
+      spawnedAt: Date.now(),
+      cliVersion: '1.0.0',
+      lastMessageAt: Date.now(),
+      hasHistory: true,
+      workingDir: '/tmp',
+      streamCardId: cardId,
+      displayMode: 'hidden',
+    };
+    const deps: any = {
+      activeSessions: new Map<string, any>([[sessionKey(rootId, MY_APP_ID), ds]]),
+      sessionReply: vi.fn(async () => 'om_reply'),
+      lastRepoScan: new Map(),
+    };
+    handlers.handleCardAction.mockImplementation((data: any, appId: string) => handleCardAction(data, deps, appId));
+    startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
+
+    const fireTarget = async (messageId: string, targetChat = chatId) => {
+      const event = makeUserMessageEvent({
+        senderOpenId: USER_OPEN_ID,
+        content: JSON.stringify({ text: '@Sub Person help with this' }),
+        messageId,
+        chatId: targetChat,
+        chatType: 'group',
+        mentions: [{ key: '@_sub', name: 'Sub Person', id: { user_id: 'u_sub' } }],
+      });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+    };
+    const click = (desired: 'on' | 'off') => ({
+      action: { value: { action: 'toggle_substitute', desired, root_id: rootId, session_id: sid } },
+      operator: { open_id: USER_OPEN_ID },
+      context: { open_message_id: cardId },
+    });
+    const handled = () => handlers.handleNewTopic.mock.calls.length + handlers.handleThreadReply.mock.calls.length;
+    const clearHandled = () => { handlers.handleNewTopic.mockClear(); handlers.handleThreadReply.mockClear(); };
+
+    // Sanity: the real store mock delegates to the real file store.
+    setSubstituteEnabledForChat(MY_APP_ID, chatId, false);
+    expect(isSubstituteEnabledForChat(MY_APP_ID, chatId)).toBe(false);
+    setSubstituteEnabledForChat(MY_APP_ID, chatId, true);
+    expect(isSubstituteEnabledForChat(MY_APP_ID, chatId)).toBe(true);
+
+    // Baseline: the real store is enabled, so the dispatcher handles @target.
+    clearHandled();
+    await fireTarget('msg-chain-on-1');
+    expect(handled()).toBeGreaterThan(0);
+
+    // Real card handler → real store off.
+    clearHandled();
+    const off = await capturedHandlers['card.action.trigger'](click('off'));
+    expect(off?.toast).toEqual(expect.objectContaining({ type: 'success' }));
+    expect(isSubstituteEnabledForChat(MY_APP_ID, chatId)).toBe(false);
+    await fireTarget('msg-chain-off');
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+
+    // Real card handler → real store on again; dispatcher resumes.
+    clearHandled();
+    const on = await capturedHandlers['card.action.trigger'](click('on'));
+    expect(on?.toast).toEqual(expect.objectContaining({ type: 'success' }));
+    await fireTarget('msg-chain-on-2');
+    expect(handled()).toBeGreaterThan(0);
+
+    // Isolation: the off state is per-chat. Another group still triggers.
+    clearHandled();
+    await capturedHandlers['card.action.trigger'](click('off'));
+    await fireTarget('msg-chain-other', otherChatId);
+    expect(handled()).toBeGreaterThan(0);
+
+    // Direct @bot is never affected by the per-chat substitute gate.
+    clearHandled();
+    const direct = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: `@BotA <at user_id="${MY_OPEN_ID}">BotA</at> help` }),
+      messageId: 'msg-chain-direct',
+      chatId,
+      chatType: 'group',
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    });
+    await capturedHandlers['im.message.receive_v1'](direct);
+    await flushEventWork();
+    expect(handled()).toBeGreaterThan(0);
+  });
+
+  it('works for topic groups when topicGroups support is enabled', async () => {
+    const chatId = 'chat-subst-topic-chain';
+    const rootId = 'om_subst_topic_root';
+    const cardId = 'om_subst_topic_card';
+    const sid = 'sess-subst-topic-chain';
+    mockGetMessageDetail.mockResolvedValue({ items: [{ chat_id: chatId }] });
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID],
+      regularGroupReplyMode: 'new-topic',
+      regularGroupMentionMode: 'never',
+      soloGroupMentionBypass: true,
+      substituteMode: {
+        enabled: true,
+        targets: [{ userId: 'u_sub', name: 'Sub Person' }],
+        disclosure: 'prefix',
+        topicGroups: true,
+      },
+    });
+    mockGetChatMode.mockResolvedValue('topic');
+    mockGetChatModeStrict.mockResolvedValue('topic');
+    mockGetCachedChatModeStrict.mockReturnValue('topic');
+    const handlers = makeHandlers();
+    const { handleCardAction } = await import('../src/im/lark/card-handler.js');
+    const { sessionKey } = await import('../src/core/types.js');
+    const ds: any = {
+      session: {
+        sessionId: sid, chatId, rootMessageId: rootId, title: 'topic substitute chain',
+        status: 'active', createdAt: new Date().toISOString(), scope: 'thread',
+        chatType: 'group', larkAppId: MY_APP_ID, ownerOpenId: USER_OPEN_ID,
+        workingDir: '/tmp', cliId: 'claude-code',
+      },
+      worker: { killed: false }, workerPort: null, workerToken: null,
+      larkAppId: MY_APP_ID, chatId, chatType: 'group', scope: 'thread',
+      spawnedAt: Date.now(), cliVersion: '1.0.0', lastMessageAt: Date.now(),
+      hasHistory: true, workingDir: '/tmp', streamCardId: cardId, displayMode: 'hidden',
+    };
+    const deps: any = {
+      activeSessions: new Map<string, any>([[sessionKey(rootId, MY_APP_ID), ds]]),
+      sessionReply: vi.fn(async () => 'om_reply'),
+      lastRepoScan: new Map(),
+    };
+    handlers.handleCardAction.mockImplementation((data: any, appId: string) => handleCardAction(data, deps, appId));
+    startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
+
+    const fireTarget = async (messageId: string) => {
+      const event = makeUserMessageEvent({
+        senderOpenId: USER_OPEN_ID,
+        content: JSON.stringify({ text: '@Sub Person help with this' }),
+        messageId, chatId, chatType: 'group',
+        mentions: [{ key: '@_sub', name: 'Sub Person', id: { user_id: 'u_sub' } }],
+      });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+    };
+    const click = (desired: 'on' | 'off') => ({
+      action: { value: { action: 'toggle_substitute', desired, root_id: rootId, session_id: sid } },
+      operator: { open_id: USER_OPEN_ID },
+      context: { open_message_id: cardId },
+    });
+    const handled = () => handlers.handleNewTopic.mock.calls.length + handlers.handleThreadReply.mock.calls.length;
+    const clearHandled = () => { handlers.handleNewTopic.mockClear(); handlers.handleThreadReply.mockClear(); };
+
+    clearHandled();
+    await fireTarget('msg-topic-on-1');
+    expect(handled()).toBeGreaterThan(0);
+
+    clearHandled();
+    const off = await capturedHandlers['card.action.trigger'](click('off'));
+    expect(off?.toast).toEqual(expect.objectContaining({ type: 'success' }));
+    expect(isSubstituteEnabledForChat(MY_APP_ID, chatId)).toBe(false);
+    await fireTarget('msg-topic-off');
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+
+    clearHandled();
+    await capturedHandlers['card.action.trigger'](click('on'));
+    await fireTarget('msg-topic-on-2');
+    expect(handled()).toBeGreaterThan(0);
+  });
+});
+
+// ─── mention 晚落定补偿（mention-reverify）───────────────────────────────────
+// 场景：用户 @ 本 bot 的群消息，WS receive 快照的 mentions[] 尚未落定（飞书服务端
+// 在发出后 ~0.1–3s 才解析），pre-admission @ 闸把消息静默忽略；编辑补 @ 救援的
+// 单次回读也可能赶在落定之前。补偿逻辑按有界延迟用 im.message.get 权威回读重判，
+// 落定为 @ 本 bot 且从未触发过任务 → 走与编辑补 @ 相同的 processMessageEvent
+// 复入链路补派发。定时器只 fake setTimeout/clearTimeout，setImmediate 保持真实，
+// 与 receive 路径的 ACK-safe 调度（setImmediate FIFO）互不干扰。
+describe('im.message.receive_v1 — mention late-resolution reverify', () => {
+  let handlers: ReturnType<typeof makeHandlers>;
+
+  const settle = async (rounds = 12) => {
+    for (let i = 0; i < rounds; i += 1) await new Promise(resolve => setImmediate(resolve));
+  };
+
+  /** REST 单条详情（getMessageDetail 的 items[0]）——mention 已落定为 @ 本 bot。 */
+  const readbackWithBotMention = (messageId: string, chatId: string, mentionOpenId: string | undefined) => ({
+    items: [{
+      message_id: messageId,
+      chat_id: chatId,
+      chat_type: 'group',
+      msg_type: 'text',
+      body: { content: JSON.stringify({ text: '@_user_1 why is this job stuck' }) },
+      create_time: String(Date.now()),
+      mentions: mentionOpenId
+        ? [{ key: '@_user_1', name: 'BotA', id: { open_id: mentionOpenId } }]
+        : [],
+      sender: { id: USER_OPEN_ID, id_type: 'open_id', sender_type: 'user' },
+    }],
+  });
+
+  const raceEvent = (messageId: string, chatId: string) => makeUserMessageEvent({
+    senderOpenId: USER_OPEN_ID,
+    content: JSON.stringify({ text: '@_user_1 why is this job stuck' }),
+    messageId,
+    chatId,
+    chatType: 'group',
+    // 快照未落定：占位符在正文里，mentions[] 为空 → 走「未 @ 本 bot」忽略分支。
+    mentions: [],
+  });
+
+  beforeEach(() => {
+    capturedHandlers = {};
+    __resetAnchorQueues();
+    __resetEventClaimsForTest();
+    _resetGrantPending();
+    _resetSeenMessagesForTest();
+    _resetTriggeredMessagesForTest();
+    _resetReverifyForTest();
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    handlers = makeHandlers();
+    mockGetChatMode.mockReset().mockResolvedValue('group');
+    mockGetChatInfo.mockReset().mockResolvedValue({ userCount: 3, botCount: 1 });
+    mockGetMessageDetail.mockReset().mockResolvedValue({ items: [] });
+    delete process.env.BOTMUX_MENTION_REVERIFY;
+    delete process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS;
+    startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.clearAllTimers();
+  });
+
+  it('drops the message at the @ gate, then recovers it once the mention resolves', async () => {
+    await capturedHandlers['im.message.receive_v1'](raceEvent('om-race-recover', 'chat-race'));
+    await settle();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+
+    mockGetMessageDetail.mockResolvedValue(readbackWithBotMention('om-race-recover', 'chat-race', MY_OPEN_ID));
+    await vi.advanceTimersByTimeAsync(2_500);
+    await settle();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+
+    // 幂等：Lark 重推同一条 receive（at-least-once）不再二连发。
+    await capturedHandlers['im.message.receive_v1'](raceEvent('om-race-recover', 'chat-race'));
+    await settle();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+    expect(hasTriggeredMessage(MY_APP_ID, 'om-race-recover')).toBe(true);
+  });
+
+  it('stays quiet when the placeholder resolves to another member', async () => {
+    await capturedHandlers['im.message.receive_v1'](raceEvent('om-race-elsewhere', 'chat-race'));
+    await settle();
+    mockGetMessageDetail.mockResolvedValue(readbackWithBotMention('om-race-elsewhere', 'chat-race', 'ou_someone_else'));
+    await vi.advanceTimersByTimeAsync(2_500);
+    await settle();
+    // 已确认 @ 的是别人：一次回读即终止，不重试、不派发。
+    expect(mockGetMessageDetail).toHaveBeenCalledTimes(1);
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
+  it('retries the readback across the delay ladder and warns before giving up', async () => {
+    await capturedHandlers['im.message.receive_v1'](raceEvent('om-race-giveup', 'chat-race'));
+    await settle();
+    // 回读始终无 mention（落定窗口异常长）→ 按次重试，耗尽后 WARN。
+    mockGetMessageDetail.mockResolvedValue(readbackWithBotMention('om-race-giveup', 'chat-race', undefined));
+    await vi.advanceTimersByTimeAsync(2_500);
+    await settle();
+    expect(mockGetMessageDetail).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(7_000 - 2_500);
+    await settle();
+    expect(mockGetMessageDetail).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(16_000 - 7_000);
+    await settle();
+    expect(mockGetMessageDetail).toHaveBeenCalledTimes(3);
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    const warned = logger.warn.mock.calls.map(([message]) => String(message)).join('\n');
+    expect(warned).toContain('om-race-giveup'.substring(0, 12));
+    expect(warned).toContain('放弃');
+  });
+
+  it('does not double-dispatch when the edit rescue already handled the message', async () => {
+    await capturedHandlers['im.message.receive_v1'](raceEvent('om-race-editwon', 'chat-race'));
+    await settle();
+    // 编辑补 @ 救援路径先派发（其回读已见 mention）。
+    mockGetMessageDetail.mockResolvedValue(readbackWithBotMention('om-race-editwon', 'chat-race', MY_OPEN_ID));
+    await capturedHandlers['im.message.updated_v1']({ message: { message_id: 'om-race-editwon', chat_id: 'chat-race' } });
+    await settle();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+
+    // receive 侧排下的补偿到期：claim 已在（triggered-store），不再补派发。
+    await vi.advanceTimersByTimeAsync(2_500);
+    await settle();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovers a message whose edit-rescue readback also raced the resolution', async () => {
+    // receive 事件未达（或快照未落定被忽略）→ 只有 im.message.updated_v1 到达，
+    // 且其单次回读仍无 mention：补偿接管并补派发。
+    mockGetMessageDetail.mockResolvedValue(readbackWithBotMention('om-race-editraced', 'chat-race', undefined));
+    await capturedHandlers['im.message.updated_v1']({ message: { message_id: 'om-race-editraced', chat_id: 'chat-race' } });
+    await settle();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+
+    mockGetMessageDetail.mockResolvedValue(readbackWithBotMention('om-race-editraced', 'chat-race', MY_OPEN_ID));
+    await vi.advanceTimersByTimeAsync(2_500);
+    await settle();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+  });
+
+  it('can be turned off with the kill switch env', async () => {
+    process.env.BOTMUX_MENTION_REVERIFY = '0';
+    try {
+      await capturedHandlers['im.message.receive_v1'](raceEvent('om-race-off', 'chat-race'));
+      await settle();
+      mockGetMessageDetail.mockResolvedValue(readbackWithBotMention('om-race-off', 'chat-race', MY_OPEN_ID));
+      await vi.advanceTimersByTimeAsync(16_000);
+      await settle();
+      expect(mockGetMessageDetail).not.toHaveBeenCalled();
+      expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    } finally {
+      delete process.env.BOTMUX_MENTION_REVERIFY;
+    }
   });
 });
