@@ -4293,9 +4293,11 @@ export async function noteTurnReceived(
   try {
     if (ds.session.vcMeetingReceiver
       && resolveVcMeetingImTurnOrigin(ds.session, triggerMessageId) !== undefined) return;
-    // Turn-exact card-off check: the reaction ack belongs to THIS message's turn,
+    // Turn-exact check: the reaction ack belongs to THIS message's turn,
     // not to whichever turn most recently overwrote currentReplyTarget.
-    if (!streamingCardDisabledFor(ds, triggerMessageId)) return;
+    // Local build 3.58.0-testfix.3: the card-off requirement was removed — the
+    // ✋→✅ turn reactions now fire in card mode too (streaming card and the
+    // on-message reaction coexist); silentTurnReactions still opts out.
     if (silentTurnReactionsFor(ds)) return;
     // Only Lark messages carry reactions — doc-comment ids / chat anchors can't.
     if (!triggerMessageId.startsWith('om_')) return;
