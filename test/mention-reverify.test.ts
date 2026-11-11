@@ -8,10 +8,12 @@ import {
   contentHasMentionPlaceholder,
   MENTION_REVERIFY_MAX_SCHEDULES,
   MENTION_REVERIFY_MAX_PENDING,
+  MENTION_REVERIFY_MAX_RETAINED,
   mentionReverifyEnabled,
   parseReverifyDelaysMs,
   releaseReverifySlot,
   reverifyPendingCount,
+  _reverifyRetainedCountForTest,
   _resetReverifyForTest,
 } from '../src/im/lark/mention-reverify.js';
 
@@ -101,12 +103,32 @@ describe('reverify slot registry', () => {
     expect(acquireReverifySlot('cli:om_1')).toBe('budget-exhausted');
   });
 
-  it('caps concurrent pending entries process-wide', () => {
+  it('caps concurrent pending entries process-wide, including reacquired keys', () => {
     for (let i = 0; i < MENTION_REVERIFY_MAX_PENDING; i += 1) {
       expect(acquireReverifySlot(`cli:om_${i}`)).toBe('ok');
     }
     expect(acquireReverifySlot('cli:om_extra')).toBe('capacity-full');
+    // 历史 key 重新排期同样受容量闸（非 pending→pending 迁移一律计费）：om_0 完成
+    // 后名额被别的消息占满，它的下一次排期必须仍被容量闸拦下。
     releaseReverifySlot('cli:om_0');
-    expect(acquireReverifySlot('cli:om_extra')).toBe('ok');
+    expect(acquireReverifySlot('cli:om_fresh')).toBe('ok');
+    expect(acquireReverifySlot('cli:om_0')).toBe('capacity-full');
+    releaseReverifySlot('cli:om_1');
+    expect(acquireReverifySlot('cli:om_0')).toBe('ok');
+  });
+
+  it('bounds retained history and evicts only completed entries', () => {
+    for (let i = 0; i < MENTION_REVERIFY_MAX_RETAINED + 500; i += 1) {
+      expect(acquireReverifySlot(`cli:om_${i}`)).toBe('ok');
+      releaseReverifySlot(`cli:om_${i}`);
+    }
+    expect(_reverifyRetainedCountForTest()).toBeLessThanOrEqual(MENTION_REVERIFY_MAX_RETAINED);
+    // 淘汰后旧 key 可重新登记：持久幂等闸是 triggered-store，未触发过的旧消息
+    // 重新被补偿是正确行为；pending 条目绝不被淘汰。
+    expect(acquireReverifySlot('cli:om_0')).toBe('ok');
+    expect(reverifyPendingCount()).toBe(1);
+    expect(acquireReverifySlot('cli:om_0')).toBe('busy');
+    releaseReverifySlot('cli:om_0');
+    expect(reverifyPendingCount()).toBe(0);
   });
 });
