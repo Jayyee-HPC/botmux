@@ -6602,6 +6602,10 @@ export function createLarkEventDispatcherRuntime(
     const { larkAppId, messageId, chatId, message, source } = input;
     try {
       if (!mentionReverifyEnabled()) return;
+      // durable-primary 模式下补偿必须走 primary 入站（canonical admission / 所有权
+      // 检查 / 持久输出都在那条链上）。本测试版不支持，直接关闭，绝不绕过
+      // primary 派发（独立复核 P1）。默认部署未启用 primary，不受影响。
+      if (runtimeOptions.enqueuePrimary) return;
       if (!messageId || !chatId) return;
       if (message?.chat_type === 'p2p') return;
       if (!contentHasMentionPlaceholder(message)) return;
@@ -6625,8 +6629,13 @@ export function createLarkEventDispatcherRuntime(
           mentionReverifyTimers.delete(key);
           void (async () => {
             const outcome = await runMentionReverifyReadback({ larkAppId, messageId, chatId: chatIdForLog, source });
-            if (outcome !== 'retry') return;
+            if (outcome !== 'retry') {
+              releaseReverifySlot(key);
+              return;
+            }
             if (idx + 1 < delays.length) {
+              // 整条重试梯持续占用同一个 pending 名额：容量统计与 busy 保护
+              // 都覆盖到序列终结为止（独立复核 P2）。
               attempt(idx + 1);
               return;
             }
@@ -6634,14 +6643,14 @@ export function createLarkEventDispatcherRuntime(
               `[mention-reverify:${larkAppId}] @ 占位符存在但 ${delays.length} 次权威回读仍未见本 bot mention，放弃 ` +
               `chat=${chatIdForLog.substring(0, 12)} msg=${messageId.substring(0, 12)} source=${source}`,
             );
-          })()
-            .catch(err => {
-              logger.warn(
-                `[mention-reverify:${larkAppId}] 补偿执行异常 msg=${messageId.substring(0, 12)}: `
-                + `${err instanceof Error ? err.message : err}`,
-              );
-            })
-            .finally(() => releaseReverifySlot(key));
+            releaseReverifySlot(key);
+          })().catch(err => {
+            logger.warn(
+              `[mention-reverify:${larkAppId}] 补偿执行异常 msg=${messageId.substring(0, 12)}: `
+              + `${err instanceof Error ? err.message : err}`,
+            );
+            releaseReverifySlot(key);
+          });
         }, wait);
         timer.unref?.();
         mentionReverifyTimers.set(key, timer);
@@ -6702,6 +6711,19 @@ export function createLarkEventDispatcherRuntime(
       `[mention-reverify:${larkAppId}] mention 晚落定，补派发 chat=${chatId.substring(0, 12)} ` +
       `msg=${messageId.substring(0, 12)} source=${source}`,
     );
+    // 与编辑补 @ 同款的两步派发前修正（独立复核 P2）：REST 条目不带 chat_type
+    //（归一化默认 'group'），派发前补判 p2p，保证私聊走对权限/路由分支；REST 行
+    // 只有 open_id，补 union_id 供团队/授权闸（canTalk）使用，否则仅靠团队身份
+    // 授权的发送者会被误判无权限。
+    if (data.message.chat_type !== 'p2p' && data.message.chat_id) {
+      const mode = await getChatMode(larkAppId, data.message.chat_id);
+      if (mode === 'p2p') data.message.chat_type = 'p2p';
+    }
+    const senderOpenId = data.sender?.sender_id?.open_id;
+    if (senderOpenId) {
+      const unionId = await resolveUnionIdFromOpenId(larkAppId, senderOpenId);
+      if (unionId) data.sender.sender_id.union_id = unionId;
+    }
     await processMessageEvent(data);
     return 'dispatched';
   }

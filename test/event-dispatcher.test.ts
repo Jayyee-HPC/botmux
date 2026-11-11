@@ -303,7 +303,7 @@ import { localeForBot, t } from '../src/i18n/index.js';
 import { hasTriggeredMessage } from '../src/services/triggered-message-store.js';
 import { _resetCacheForTest as _resetTriggeredMessagesForTest } from '../src/services/triggered-message-store.js';
 import { _resetCacheForTest as _resetSeenMessagesForTest } from '../src/services/seen-message-store.js';
-import { _resetReverifyForTest } from '../src/im/lark/mention-reverify.js';
+import { _resetReverifyForTest, reverifyPendingCount } from '../src/im/lark/mention-reverify.js';
 import { logger } from '../src/utils/logger.js';
 import { config } from '../src/config.js';
 import { isSubstituteEnabledForChat, setSubstituteEnabledForChat } from '../src/services/substitute-chat-toggle-store.js';
@@ -14977,16 +14977,42 @@ describe('im.message.receive_v1 — mention late-resolution reverify', () => {
     await vi.advanceTimersByTimeAsync(2_500);
     await settle();
     expect(mockGetMessageDetail).toHaveBeenCalledTimes(1);
+    // 重试梯进行中：pending 名额保持占用（容量统计覆盖整个梯，不是每档释放）。
+    expect(reverifyPendingCount()).toBe(1);
     await vi.advanceTimersByTimeAsync(7_000 - 2_500);
     await settle();
     expect(mockGetMessageDetail).toHaveBeenCalledTimes(2);
+    expect(reverifyPendingCount()).toBe(1);
     await vi.advanceTimersByTimeAsync(16_000 - 7_000);
     await settle();
     expect(mockGetMessageDetail).toHaveBeenCalledTimes(3);
+    // 终结（放弃）后才释放。
+    expect(reverifyPendingCount()).toBe(0);
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     const warned = logger.warn.mock.calls.map(([message]) => String(message)).join('\n');
     expect(warned).toContain('om-race-giveup'.substring(0, 12));
     expect(warned).toContain('放弃');
+  });
+
+  it('resolves the sender union_id and p2p chat type before replaying the REST row', async () => {
+    // im.message.get 的 REST 行不带 chat_type（归一化默认 group）、sender 只有
+    // open_id。补派发前必须走与编辑补 @ 相同的两步修正，否则私聊消息按群路由、
+    // 仅靠团队 union_id 授权的发送者会被 canTalk 误拒。
+    mockResolveUnionIdFromOpenId.mockReset().mockResolvedValue('on_user_union');
+    mockGetChatMode.mockReset().mockResolvedValue('p2p');
+    // 回读 #1（编辑路径自己的权威回读）：mention 未落定 → 在 @ 闸被忽略 → 排期补偿。
+    mockGetMessageDetail.mockResolvedValueOnce(readbackWithBotMention('om-race-p2pfix', 'chat-p2p-fix', undefined));
+    await capturedHandlers['im.message.updated_v1']({ message: { message_id: 'om-race-p2pfix', chat_id: 'chat-p2p-fix' } });
+    await settle();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    // 回读 #2（补偿梯）：mention 已落定 → 派发前完成 chat_type / union_id 修正。
+    mockGetMessageDetail.mockResolvedValue(readbackWithBotMention('om-race-p2pfix', 'chat-p2p-fix', MY_OPEN_ID));
+    await vi.advanceTimersByTimeAsync(2_500);
+    await settle();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+    expect(handlers.handleNewTopic.mock.calls[0][1].chatType).toBe('p2p');
+    expect(mockResolveUnionIdFromOpenId).toHaveBeenCalledWith(MY_APP_ID, USER_OPEN_ID);
+    expect(reverifyPendingCount()).toBe(0);
   });
 
   it('does not double-dispatch when the edit rescue already handled the message', async () => {

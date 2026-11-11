@@ -93,55 +93,79 @@ export function parseReverifyDelaysMs(
 export const MENTION_REVERIFY_MAX_SCHEDULES = 6;
 /** 进程内同时 pending 的补偿排期上限（消息风暴保险丝）。 */
 export const MENTION_REVERIFY_MAX_PENDING = 300;
+/** 登记表保留上限（含已完成条目）：长跑进程的内存与扫描有界；只淘汰非 pending 条目。 */
+export const MENTION_REVERIFY_MAX_RETAINED = 2000;
 
 export type ReverifyAcquireResult = 'ok' | 'busy' | 'budget-exhausted' | 'capacity-full';
 
 interface ReverifyState {
-  /** 历史累计排期次数（防病态循环，跨 pending 生命周期持久到进程结束）。 */
+  /** 历史累计排期次数（防病态循环，跨 pending 生命周期持久到条目被淘汰）。 */
   schedulesUsed: number;
-  /** 是否有进行中的排期（容量按它计；回读执行期间也保持 pending）。 */
+  /** 是否有进行中的排期（含整个重试梯与回读执行窗口；容量按它计）。 */
   pending: boolean;
 }
 
 const reverifyStates = new Map<string, ReverifyState>();
+let pendingReverifyCount = 0;
 
+/** O(1)：当前进行中的补偿排期数。 */
 export function reverifyPendingCount(): number {
-  let count = 0;
-  for (const state of reverifyStates.values()) {
-    if (state.pending) count += 1;
+  return pendingReverifyCount;
+}
+
+/** 有界保留：超限时从最旧开始淘汰**非 pending** 条目（Map 迭代序 = 插入序）。
+ * 淘汰会丢掉该 key 的累计预算——可接受：持久幂等闸是 triggered-store，一条
+ * 未触发过的旧消息被重新补偿本身是正确行为。 */
+function pruneRetained(): void {
+  if (reverifyStates.size <= MENTION_REVERIFY_MAX_RETAINED) return;
+  for (const [key, state] of reverifyStates) {
+    if (reverifyStates.size <= MENTION_REVERIFY_MAX_RETAINED) break;
+    if (!state.pending) reverifyStates.delete(key);
   }
-  return count;
 }
 
 /**
- * 为一次补偿排期登记。返回：
- *  - 'ok'：登记成功（attemptsUsed+1、占用一个 pending 名额）；
- *  - 'busy'：该 key 已有进行中的排期（含回读执行窗口）；
- *  - 'budget-exhausted'：该 key 累计排期次数已达硬上限；
+ * 为一次补偿排期登记。容量闸作用于**每一次** 非 pending→pending 迁移（新 key
+ * 与历史 key 的重新排期同样计费），不是只在插入新条目时检查。返回：
+ *  - 'ok'：登记成功（schedulesUsed+1、占用一个 pending 名额）；
+ *  - 'busy'：该 key 已有进行中的排期（含整个重试梯）；
+ *  - 'budget-exhausted'：该 key 累计排期次数已达硬上限（且条目未被淘汰）；
  *  - 'capacity-full'：进程 pending 总量已达上限。
  * 调用方对非 'ok' 一律放弃（可留日志），绝不重试自旋。
  */
 export function acquireReverifySlot(key: string): ReverifyAcquireResult {
-  let state = reverifyStates.get(key);
+  const state = reverifyStates.get(key);
+  if (state?.pending) return 'busy';
+  if (pendingReverifyCount >= MENTION_REVERIFY_MAX_PENDING) return 'capacity-full';
+  if (state && state.schedulesUsed >= MENTION_REVERIFY_MAX_SCHEDULES) return 'budget-exhausted';
+  const target = state ?? { schedulesUsed: 0, pending: false };
   if (!state) {
-    if (reverifyPendingCount() >= MENTION_REVERIFY_MAX_PENDING) return 'capacity-full';
-    state = { schedulesUsed: 0, pending: false };
-    reverifyStates.set(key, state);
+    reverifyStates.set(key, target);
+    pruneRetained();
   }
-  if (state.pending) return 'busy';
-  if (state.schedulesUsed >= MENTION_REVERIFY_MAX_SCHEDULES) return 'budget-exhausted';
-  state.pending = true;
-  state.schedulesUsed += 1;
+  target.pending = true;
+  target.schedulesUsed += 1;
+  pendingReverifyCount += 1;
   return 'ok';
 }
 
-/** 释放 pending 名额（schedulesUsed 保留，作为该 key 的累计预算）。 */
+/** 释放 pending 名额（schedulesUsed 保留，作为该 key 的累计预算）。
+ * 调用方只在整条重试梯终结（派发/已触发/指向他人/放弃/异常）时调用。 */
 export function releaseReverifySlot(key: string): void {
   const state = reverifyStates.get(key);
-  if (state) state.pending = false;
+  if (state?.pending) {
+    state.pending = false;
+    pendingReverifyCount -= 1;
+  }
+}
+
+/** Test-only：登记表当前保留条目数（含已完成未淘汰的）。 */
+export function _reverifyRetainedCountForTest(): number {
+  return reverifyStates.size;
 }
 
 /** Test-only：清空登记表。 */
 export function _resetReverifyForTest(): void {
   reverifyStates.clear();
+  pendingReverifyCount = 0;
 }
