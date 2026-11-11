@@ -301,6 +301,9 @@ import {
 import { getPendingGrantLimits, _resetForTest as _resetGrantPending } from '../src/im/lark/grant-pending.js';
 import { localeForBot, t } from '../src/i18n/index.js';
 import { hasTriggeredMessage } from '../src/services/triggered-message-store.js';
+import { _resetCacheForTest as _resetTriggeredMessagesForTest } from '../src/services/triggered-message-store.js';
+import { _resetCacheForTest as _resetSeenMessagesForTest } from '../src/services/seen-message-store.js';
+import { _resetReverifyForTest } from '../src/im/lark/mention-reverify.js';
 import { logger } from '../src/utils/logger.js';
 import { config } from '../src/config.js';
 import { isSubstituteEnabledForChat, setSubstituteEnabledForChat } from '../src/services/substitute-chat-toggle-store.js';
@@ -14870,5 +14873,163 @@ describe('substitute toggle real handler/store/dispatcher chain', () => {
     await capturedHandlers['card.action.trigger'](click('on'));
     await fireTarget('msg-topic-on-2');
     expect(handled()).toBeGreaterThan(0);
+  });
+});
+
+// ─── mention 晚落定补偿（mention-reverify）───────────────────────────────────
+// 场景：用户 @ 本 bot 的群消息，WS receive 快照的 mentions[] 尚未落定（飞书服务端
+// 在发出后 ~0.1–3s 才解析），pre-admission @ 闸把消息静默忽略；编辑补 @ 救援的
+// 单次回读也可能赶在落定之前。补偿逻辑按有界延迟用 im.message.get 权威回读重判，
+// 落定为 @ 本 bot 且从未触发过任务 → 走与编辑补 @ 相同的 processMessageEvent
+// 复入链路补派发。定时器只 fake setTimeout/clearTimeout，setImmediate 保持真实，
+// 与 receive 路径的 ACK-safe 调度（setImmediate FIFO）互不干扰。
+describe('im.message.receive_v1 — mention late-resolution reverify', () => {
+  let handlers: ReturnType<typeof makeHandlers>;
+
+  const settle = async (rounds = 12) => {
+    for (let i = 0; i < rounds; i += 1) await new Promise(resolve => setImmediate(resolve));
+  };
+
+  /** REST 单条详情（getMessageDetail 的 items[0]）——mention 已落定为 @ 本 bot。 */
+  const readbackWithBotMention = (messageId: string, chatId: string, mentionOpenId: string | undefined) => ({
+    items: [{
+      message_id: messageId,
+      chat_id: chatId,
+      chat_type: 'group',
+      msg_type: 'text',
+      body: { content: JSON.stringify({ text: '@_user_1 why is this job stuck' }) },
+      create_time: String(Date.now()),
+      mentions: mentionOpenId
+        ? [{ key: '@_user_1', name: 'BotA', id: { open_id: mentionOpenId } }]
+        : [],
+      sender: { id: USER_OPEN_ID, id_type: 'open_id', sender_type: 'user' },
+    }],
+  });
+
+  const raceEvent = (messageId: string, chatId: string) => makeUserMessageEvent({
+    senderOpenId: USER_OPEN_ID,
+    content: JSON.stringify({ text: '@_user_1 why is this job stuck' }),
+    messageId,
+    chatId,
+    chatType: 'group',
+    // 快照未落定：占位符在正文里，mentions[] 为空 → 走「未 @ 本 bot」忽略分支。
+    mentions: [],
+  });
+
+  beforeEach(() => {
+    capturedHandlers = {};
+    __resetAnchorQueues();
+    __resetEventClaimsForTest();
+    _resetGrantPending();
+    _resetSeenMessagesForTest();
+    _resetTriggeredMessagesForTest();
+    _resetReverifyForTest();
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    handlers = makeHandlers();
+    mockGetChatMode.mockReset().mockResolvedValue('group');
+    mockGetChatInfo.mockReset().mockResolvedValue({ userCount: 3, botCount: 1 });
+    mockGetMessageDetail.mockReset().mockResolvedValue({ items: [] });
+    delete process.env.BOTMUX_MENTION_REVERIFY;
+    delete process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS;
+    startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.clearAllTimers();
+  });
+
+  it('drops the message at the @ gate, then recovers it once the mention resolves', async () => {
+    await capturedHandlers['im.message.receive_v1'](raceEvent('om-race-recover', 'chat-race'));
+    await settle();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+
+    mockGetMessageDetail.mockResolvedValue(readbackWithBotMention('om-race-recover', 'chat-race', MY_OPEN_ID));
+    await vi.advanceTimersByTimeAsync(2_500);
+    await settle();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+
+    // 幂等：Lark 重推同一条 receive（at-least-once）不再二连发。
+    await capturedHandlers['im.message.receive_v1'](raceEvent('om-race-recover', 'chat-race'));
+    await settle();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+    expect(hasTriggeredMessage(MY_APP_ID, 'om-race-recover')).toBe(true);
+  });
+
+  it('stays quiet when the placeholder resolves to another member', async () => {
+    await capturedHandlers['im.message.receive_v1'](raceEvent('om-race-elsewhere', 'chat-race'));
+    await settle();
+    mockGetMessageDetail.mockResolvedValue(readbackWithBotMention('om-race-elsewhere', 'chat-race', 'ou_someone_else'));
+    await vi.advanceTimersByTimeAsync(2_500);
+    await settle();
+    // 已确认 @ 的是别人：一次回读即终止，不重试、不派发。
+    expect(mockGetMessageDetail).toHaveBeenCalledTimes(1);
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
+  it('retries the readback across the delay ladder and warns before giving up', async () => {
+    await capturedHandlers['im.message.receive_v1'](raceEvent('om-race-giveup', 'chat-race'));
+    await settle();
+    // 回读始终无 mention（落定窗口异常长）→ 按次重试，耗尽后 WARN。
+    mockGetMessageDetail.mockResolvedValue(readbackWithBotMention('om-race-giveup', 'chat-race', undefined));
+    await vi.advanceTimersByTimeAsync(2_500);
+    await settle();
+    expect(mockGetMessageDetail).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(7_000 - 2_500);
+    await settle();
+    expect(mockGetMessageDetail).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(16_000 - 7_000);
+    await settle();
+    expect(mockGetMessageDetail).toHaveBeenCalledTimes(3);
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    const warned = logger.warn.mock.calls.map(([message]) => String(message)).join('\n');
+    expect(warned).toContain('om-race-giveup'.substring(0, 12));
+    expect(warned).toContain('放弃');
+  });
+
+  it('does not double-dispatch when the edit rescue already handled the message', async () => {
+    await capturedHandlers['im.message.receive_v1'](raceEvent('om-race-editwon', 'chat-race'));
+    await settle();
+    // 编辑补 @ 救援路径先派发（其回读已见 mention）。
+    mockGetMessageDetail.mockResolvedValue(readbackWithBotMention('om-race-editwon', 'chat-race', MY_OPEN_ID));
+    await capturedHandlers['im.message.updated_v1']({ message: { message_id: 'om-race-editwon', chat_id: 'chat-race' } });
+    await settle();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+
+    // receive 侧排下的补偿到期：claim 已在（triggered-store），不再补派发。
+    await vi.advanceTimersByTimeAsync(2_500);
+    await settle();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovers a message whose edit-rescue readback also raced the resolution', async () => {
+    // receive 事件未达（或快照未落定被忽略）→ 只有 im.message.updated_v1 到达，
+    // 且其单次回读仍无 mention：补偿接管并补派发。
+    mockGetMessageDetail.mockResolvedValue(readbackWithBotMention('om-race-editraced', 'chat-race', undefined));
+    await capturedHandlers['im.message.updated_v1']({ message: { message_id: 'om-race-editraced', chat_id: 'chat-race' } });
+    await settle();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+
+    mockGetMessageDetail.mockResolvedValue(readbackWithBotMention('om-race-editraced', 'chat-race', MY_OPEN_ID));
+    await vi.advanceTimersByTimeAsync(2_500);
+    await settle();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+  });
+
+  it('can be turned off with the kill switch env', async () => {
+    process.env.BOTMUX_MENTION_REVERIFY = '0';
+    try {
+      await capturedHandlers['im.message.receive_v1'](raceEvent('om-race-off', 'chat-race'));
+      await settle();
+      mockGetMessageDetail.mockResolvedValue(readbackWithBotMention('om-race-off', 'chat-race', MY_OPEN_ID));
+      await vi.advanceTimersByTimeAsync(16_000);
+      await settle();
+      expect(mockGetMessageDetail).not.toHaveBeenCalled();
+      expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    } finally {
+      delete process.env.BOTMUX_MENTION_REVERIFY;
+    }
   });
 });
