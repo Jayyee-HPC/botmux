@@ -224,11 +224,10 @@ describe('worker × Grok folder trust — real chain (worker + PTY + Grok adapte
     expect(unreadable.notices[0]).toContain('1.0.62');
     expect(readFileSync(unreadable.store, 'utf-8')).toBe('folders = { "/root/iserver" = { trusted = true } }\n');
 
-    // ── C: unchanged timing (well inside the hard cap), plus the upgrade ────
-    await waitFor(stuck, 'the transcript notice', () => stuck.notices.length > 0, 40_000);
-    expect(stuck.notices).toHaveLength(1);
-    expect(stuck.notices[0]).toContain('采集不到本轮回复');
-    expect(stuck.notices[0]).toContain('刚升级到 1.0.67');
+    // ── C: unchanged timing (well inside the hard cap); the transcript
+    // notice is retired (2026-11-13) — the lease drop lands in the log only.
+    await waitFor(stuck, 'the lease expiry to hit the log', () => /could not collect turn/.test(stuck.logText()), 40_000);
+    expect(stuck.notices, 'retired transcript notice must not reach the user').toEqual([]);
 
     // ── B: same dialog, already explained at spawn → recognized, not re-told ─
     await waitFor(denied, 'the dialog to be recognized', () => denied.logText().includes('startup is blocked on folder_trust'), 30_000);
