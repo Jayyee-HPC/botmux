@@ -3833,16 +3833,19 @@ function noteTraexResumeTargetLeftInDefaultHome(cliSessionId: string): void {
   });
 }
 
-function uncollectedStructuredTurnNotice(): string {
+/** 2026-11-13 owner decision: the "turn never showed up in the transcript"
+ *  user notice is retired — it fired without actionable value on this fleet
+ *  (slow cold-resume starts, outage retries) and read as noise. The blocked-
+ *  startup notice stays: that one names a cause the user can act on. Lease-
+ *  expiry drops remain in the daemon log either way. */
+function uncollectedStructuredTurnNotice(): string | null {
   const blocked = freshCliNeverReady() && startupBlocker?.generation === cliSpawnGeneration
     ? startupBlocker.blocker
     : null;
   if (blocked) {
     return t('worker.structured_turn_not_started_blocked', { cliName: cliName(), blocker: startupBlockerLabel(blocked) });
   }
-  const firstTurnOfFreshStart = promptReadyEdges === promptReadyEdgesAtFreshCliStart && !lastInitConfig?.adoptMode;
-  return t('worker.structured_turn_not_collected', { cliName: cliName() })
-    + (firstTurnOfFreshStart ? startupUpgradeHint() : '');
+  return null;
 }
 
 /** Folders whose explicit "do not trust" this worker already reported. */
@@ -13599,10 +13602,12 @@ function retireRpcLifecycleFromStructuredTerminal(
  *  qualify is decided by `uncollectedTurnsNeedingNotice`. */
 function notifyUncollectedStructuredTurns(turns: readonly CodexPendingTurn[]): void {
   for (const turn of turns) {
-    log(`Structured bridge could not collect turn ${turn.turnId}: no transcript start before the pre-start lease expired; notifying the thread`);
+    log(`Structured bridge could not collect turn ${turn.turnId}: no transcript start before the pre-start lease expired`);
+    const notice = uncollectedStructuredTurnNotice();
+    if (!notice) continue;
     send({
       type: 'user_notify',
-      message: uncollectedStructuredTurnNotice(),
+      message: notice,
       turnId: turn.turnId,
     });
   }
