@@ -481,6 +481,7 @@ import {
   reconcileRestoredStreamingCardStatus,
   sweepStaleWorkingCards,
   isSessionTransferring,
+  isSessionLifecycleInFlight,
   snapshotCodexAppFinalSettlements,
   codexAppFinalSettlementCount,
   type WorkerSessionReplyOptions,
@@ -503,6 +504,7 @@ import {
   collectSessionTurnGarbage,
 } from './core/worker-pool.js';
 import { resetPromptCacheKeepalive, runPromptCacheKeepaliveSweep, statuslineContextTokens } from './core/prompt-cache-keepalive.js';
+import { startWorkerWatchdogShadow, type WatchdogSubject } from './core/worker-watchdog-shadow.js';
 import { noteIdleAutoCompactTurnStarted, runIdleAutoCompactSweep, type IdleAutoCompactNotice } from './core/idle-auto-compact.js';
 import { ensureServerThenReapOrphanTmuxServers, orphanTmuxReaperEnabled, reaperCandidateSocketNames } from './core/orphan-tmux-reaper.js';
 import { runPeriodicOrphanSessionSweep, loadRichProcsLinux, enumerateThreadLockHolders, enumerateOrphanPanes, readProcEnviron } from './core/orphan-session-reaper.js';
@@ -34900,6 +34902,39 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   }, 60_000);
   idleWorkerSweepTimer.unref?.();
 
+  const watchdogSubject = (key: string, ds: DaemonSession | undefined): WatchdogSubject | undefined => {
+    if (!ds?.worker || ds.worker.killed || ds.worker.exitCode !== null || ds.worker.signalCode !== null
+      || ds.worker.connected === false || ds.larkAppId !== cfg.larkAppId || ds.session.status !== 'active'
+      || ds.session.pid !== ds.worker.pid || !ds.session.pidProcStart
+      || ds.workerGeneration === undefined || ds.session.workerGeneration !== ds.workerGeneration
+      || (ds.initConfig?.cliId ?? ds.session.cliId) !== 'hermes') return;
+    const kind = ds.initConfig?.backendType ?? ds.session.backendType;
+    if (kind !== 'pty' && kind !== 'tmux') return;
+    const eligible = ds.workerReady === true && ds.cliReady === true
+      && !isSessionTransferring(ds) && !isSessionLifecycleInFlight(ds)
+      && !ds.adoptedFrom && !ds.session.adoptedFrom && !ds.initConfig?.adoptMode
+      && !ds.session.queued && !ds.session.locked && !ds.session.principalLane && !ds.session.workflowNode
+      && !ds.session.vcMeetingReceiver && !ds.session.readonlyTaskContinuation
+      && !ds.pendingRepo && !ds.worktreeCreating && !ds.pendingSuspendReason
+      && !ds.remoteCloseState && !ds.remoteShutdownState && !ds.tuiPromptCardId && !ds.tuiPromptProcessing
+      && !ds.agentAttention && !ds.usageLimit && !ds.backgroundTaskCount && !ds.finalOutputDeliveriesInFlight?.size;
+    return { key, worker: ds.worker, generation: ds.workerGeneration, birth: ds.session.pidProcStart,
+      capture: ds.captureIdentity?.workerGeneration === ds.workerGeneration ? ds.captureIdentity : undefined,
+      gate: eligible && ds.lastScreenStatus === 'working' ? 'busy' : 'other' };
+  };
+  const stopWorkerWatchdog = startWorkerWatchdogShadow({
+    env: () => process.env,
+    *subjects() {
+      for (const [key, ds] of activeSessions) {
+        const subject = watchdogSubject(key, ds);
+        if (subject) yield subject;
+      }
+    },
+    current: key => watchdogSubject(key, activeSessions.get(key)),
+    now: () => performance.now(),
+    log: (line, attention) => attention ? logger.warn(line) : logger.info(line),
+  });
+
   // Periodic orphan-tmux SESSION sweep. Default ON but REPORT-ONLY: it logs
   // displaced botmux servers/panes on each candidate socket label and never
   // signals. The narrow bare-wrapper kill is a separate, default-OFF switch and
@@ -35655,6 +35690,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     for (const key of [...vcMeetingPendingInvites.keys()]) deleteVcMeetingPendingInvite(key);
     clearInterval(descriptorHeartbeat);
     clearInterval(idleWorkerSweepTimer);
+    stopWorkerWatchdog();
     clearInterval(orphanSessionSweepTimer);
     clearTimeout(orphanSessionSweepKickoff);
     clearInterval(sessionOwnerReminderTimer);
@@ -35927,6 +35963,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     setCrossPrincipalInterruptionDisableHandler(null);
     clearInterval(descriptorHeartbeat);
     clearInterval(idleWorkerSweepTimer);
+    stopWorkerWatchdog();
     clearInterval(orphanSessionSweepTimer);
     clearTimeout(orphanSessionSweepKickoff);
     clearInterval(sessionOwnerReminderTimer);
