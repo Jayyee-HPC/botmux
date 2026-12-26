@@ -440,6 +440,12 @@ export interface DashboardGlobalConfig {
    *  exact attach target is available. 'resume' keeps the prior direct CLI
    *  resume behavior for supported CLIs. */
   localCliOpenMode?: LocalCliOpenMode;
+  /** Periodic orphan-tmux session sweep (report-only census of displaced
+   *  servers/panes). Default ON; explicit false disables. */
+  tmuxOrphanSessionSweep?: boolean;
+  /** Destructive arm of the session sweep: signal only a proven taken-over
+   *  bare-wrapper pane. Default OFF. */
+  tmuxOrphanSessionBareWrapperKill?: boolean;
   /** Experimental current-chat bot discovery via Lark `/members/bots`. Default
    *  ON (absent ⇒ enabled); set false to disable from the dashboard. Read live
    *  by the daemon — see config.ts `resolveChatBotDiscoveryConfig`. */

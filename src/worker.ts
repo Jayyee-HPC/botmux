@@ -31066,21 +31066,6 @@ process.on('message', async (raw: unknown) => {
       send({ type: 'worker_watchdog_sample', sequence: msg.sequence, evidence });
       break;
     }
-    case 'protected_mcp_secret_channel_result': {
-      const pending = pendingProtectedSecretChannels.get(msg.requestId);
-      if (!pending) {
-        if (isDuplexHandle(handle)) handle.destroy();
-        break;
-      }
-      pendingProtectedSecretChannels.delete(msg.requestId);
-      clearTimeout(pending.timeout);
-      if (msg.ok && isDuplexHandle(handle)) pending.resolve(handle);
-      else {
-        if (isDuplexHandle(handle)) handle.destroy();
-        pending.reject(new Error(msg.error ?? 'protected MCP secret channel is unavailable'));
-      }
-      break;
-    }
     case 'link_ref_register_result': {
       const pending = pendingLinkRefRegistrations.get(msg.requestId);
       if (!pending) break;

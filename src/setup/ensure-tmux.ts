@@ -108,6 +108,20 @@ export interface TmuxVersion {
 
 /** Parse `tmux -V` output (`tmux 3.3a`, `tmux 2.8`, …). Letter suffixes are
  *  ignored; unparseable input returns null. */
+export function clientTmuxVersionForEnv(env: NodeJS.ProcessEnv): TmuxVersion | null {
+  try {
+    const out = execFileSync('tmux', ['-V'], {
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: TMUX_VERSION_PROBE_TIMEOUT_MS,
+      env: tmuxEnv(env),
+    });
+    return parseTmuxVersion(out);
+  } catch {
+    return null;
+  }
+}
+
 export function parseTmuxVersion(raw: string): TmuxVersion | null {
   const match = /(\d+)\.(\d+)/.exec(String(raw ?? ''));
   if (!match) return null;
