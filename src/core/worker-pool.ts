@@ -44766,6 +44766,11 @@ function setupWorkerHandlers(
          * to this receipt; a failure releases that claim too, so a replayed
          * terminal routes — and falls back here — again. */
         const postSilentTextReceipt = (fromStaleRoute = false): void => {
+          // fork 变更（12-28）：静默轮（!requiresReply）的「本轮已处理完毕」自动回执
+          // 改为 bot 级配置门控。bot 配置 silentTurnReceipt: false 时不发——多 bot
+          // 车队里 bot 互相 @ 且判静默的高频场景下这些回执是纯噪音；必答缺失
+          // （requiresReply=true）的回执是错误信号，不受此配置影响，保留不动。
+          if (!requiresReply && getBot(ds.larkAppId).config.silentTurnReceipt === false) return;
           // Use this turn's requester, never the newest sender. The receipt
           // route falls back here only after it has already detected staleness.
           // A direct text send may also become stale during transport setup.
