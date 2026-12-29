@@ -6,7 +6,7 @@ import {
   deliverAuthLink,
   directOrEphemeral,
 } from '../src/core/auth-link-delivery.js';
-import { hasPriorUncertainCardAttempt } from '../src/im/lark/card-text-fallback.js';
+import { hasPriorUncertainCardAttempt, markErrorWithPriorUncertainCardAttempt } from '../src/im/lark/card-text-fallback.js';
 import { LarkApiError } from '../src/im/lark/lark-errors.js';
 import { t } from '../src/i18n/index.js';
 import { logger } from '../src/utils/logger.js';
@@ -217,6 +217,61 @@ describe('deliverAuthLink: person outside the bot availability (230013)', () => 
     expect(notifyAdmins).toHaveBeenCalledTimes(1);
     expect(h.inPlace).toEqual([t('auth_link.out_of_range_admins_told', { bot: '语音bot' }, 'zh')]);
     expect(h.inPlace.join('')).not.toContain(LINK);
+  });
+
+  it('a bot target skips the availability escalation entirely: no relay, no ephemeral, no admin notice, no group notice', async () => {
+    const h = harness(async () => { throw refused(); });
+    const relayViaPlatform = vi.fn(async () => 'sent' as const);
+    const notifyAdmins = vi.fn(async () => true);
+    const sendEphemeral = vi.fn(async () => undefined);
+    expect(await deliverAuthLink({
+      privateChat: false, openId: 'ou_bot', text: LINK, ...h, locale: 'zh', sendEphemeral,
+      outOfRange: () => ({ botName: '语音bot', relayViaPlatform, notifyAdmins, isBotTarget: async () => true }),
+    })).toBe('out_of_range_bot');
+    expect(relayViaPlatform).not.toHaveBeenCalled();
+    expect(sendEphemeral).not.toHaveBeenCalled();
+    expect(notifyAdmins).not.toHaveBeenCalled();
+    expect(h.inPlace).toEqual([]);
+    expect(h.inPlace.join('')).not.toContain(LINK);
+  });
+
+  it('an uncertain prior write dominates the bot shortcut: the claim-keeping dm_failed path stays', async () => {
+    // A gate retry can surface the final 230013 while an earlier sub-attempt's
+    // outcome is unknown. The bot shortcut must not reclassify that as a clean
+    // skip — dm_failed keeps the caller's claim semantics for unknown writes.
+    const uncertainRefusal = markErrorWithPriorUncertainCardAttempt(refused());
+    const h = harness(async () => { throw uncertainRefusal; });
+    const notifyAdmins = vi.fn(async () => true);
+    expect(await deliverAuthLink({
+      privateChat: false, openId: 'ou_bot', text: LINK, ...h, locale: 'zh',
+      outOfRange: () => ({ botName: '语音bot', notifyAdmins, isBotTarget: async () => true }),
+    })).toBe('dm_failed');
+    expect(notifyAdmins).not.toHaveBeenCalled();
+    expect(h.inPlace.join('')).not.toContain(LINK);
+  });
+
+  it('a human target (isBotTarget false) keeps the full escalation', async () => {
+    const h = harness(async () => { throw refused(); });
+    const notifyAdmins = vi.fn(async () => true);
+    expect(await deliverAuthLink({
+      privateChat: false, openId: 'ou_a', text: LINK, ...h, locale: 'zh',
+      sendEphemeral: async () => { throw new LarkApiError('not a group (code: 18053)', 18053); },
+      outOfRange: () => ({ botName: '语音bot', notifyAdmins, isBotTarget: async () => false }),
+    })).toBe('out_of_range');
+    expect(notifyAdmins).toHaveBeenCalledTimes(1);
+    expect(h.inPlace).toEqual([t('auth_link.out_of_range_admins_told', { bot: '语音bot' }, 'zh')]);
+  });
+
+  it('a failing bot check falls back to the legacy escalation', async () => {
+    const h = harness(async () => { throw refused(); });
+    const notifyAdmins = vi.fn(async () => true);
+    expect(await deliverAuthLink({
+      privateChat: false, openId: 'ou_a', text: LINK, ...h, locale: 'zh',
+      sendEphemeral: async () => { throw new LarkApiError('not a group (code: 18053)', 18053); },
+      outOfRange: () => ({ botName: '语音bot', notifyAdmins, isBotTarget: async () => { throw new Error('member listing failed'); } }),
+    })).toBe('out_of_range');
+    expect(notifyAdmins).toHaveBeenCalledTimes(1);
+    expect(h.inPlace).toEqual([t('auth_link.out_of_range_admins_told', { bot: '语音bot' }, 'zh')]);
   });
 
   it('unbound host and no admin reached: the group is told to contact the admin', async () => {

@@ -10,7 +10,7 @@
  */
 import { effectiveBotDisplayName, getBot, getDashboardAdminOpenIds } from '../bot-registry.js';
 import { t, localeForBot, type Locale } from '../i18n/index.js';
-import { sendUserMessage, getCachedChatName, getChatNameAndMode } from '../im/lark/client.js';
+import { sendUserMessage, getCachedChatName, getChatNameAndMode, listChatBotMembersWithStatus } from '../im/lark/client.js';
 import { isLarkCardContentRejectionForTextFallback } from '../im/lark/card-text-fallback.js';
 import { withLarkCallTimeout } from '../im/lark/lark-get.js';
 import { normalizeBrand, chatAppLink, threadAppLink, type Brand } from '../im/lark/lark-hosts.js';
@@ -424,6 +424,25 @@ export function outOfRangeEscalation(
   const sanitizedContext = sanitizeOutOfRangeContext(context);
   return {
     botName,
+    // A group's CONFIGURED bot members are the only reliable "this open_id is
+    // a bot" signal: those rows come from our own registered bot apps (chat
+    // membership verified per app), so a human can never appear there. The
+    // merged list also carries observed/introduce entries whose identity may
+    // be unconfirmed — a human misfiled there must keep the legacy
+    // escalation — so only source==='configured' rows can suppress. Kept
+    // absent for p2p and when no chat context survives sanitizing; any
+    // listing failure resolves to false (legacy escalation still runs).
+    ...(sanitizedContext.chatId && !sanitizedContext.isP2p ? {
+      isBotTarget: async () => {
+        try {
+          const { members } = await listChatBotMembersWithStatus(larkAppId, sanitizedContext.chatId!);
+          return members.some(member => member.source === 'configured' && member.openId === openId);
+        } catch (error) {
+          logger.warn(`[auth-link] bot-member check for ${openId} in ${sanitizedContext.chatId} failed: ${errorMessage(error)}`);
+          return false;
+        }
+      },
+    } : {}),
     ...(readPlatformBinding() ? {
       relayViaPlatform: async (text: string) => {
         const unionId = await platformUnionIdFor(larkAppId, openId);
