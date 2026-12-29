@@ -56,6 +56,45 @@ function cardMarkdown(callIndex = 0): { title: string; markdown: string } {
   return { title: card.header.title.content, markdown: card.body.elements[0].content };
 }
 
+describe('outOfRangeEscalation: bot-target detection wiring', () => {
+  const configuredBot = { openId: 'ou_peer_bot', larkAppId: 'cli_other', name: 'Peer', displayName: 'Peer', mentionable: true, source: 'configured' };
+  const mockStatus = (members: any[]) =>
+    vi.spyOn(client, 'listChatBotMembersWithStatus').mockResolvedValue({ members, reliable: true } as any);
+
+  it('exposes isBotTarget for a group context and matches a configured bot member', async () => {
+    mockStatus([configuredBot]);
+    const escalation = outOfRangeEscalation(appId, 'ou_peer_bot', undefined, fullContext);
+    expect(typeof escalation.isBotTarget).toBe('function');
+    await expect(escalation.isBotTarget!()).resolves.toBe(true);
+  });
+
+  it('a person outside the configured bot members is not a bot target', async () => {
+    mockStatus([configuredBot]);
+    const escalation = outOfRangeEscalation(appId, 'ou_human', undefined, fullContext);
+    await expect(escalation.isBotTarget!()).resolves.toBe(false);
+  });
+
+  it('an introduce-source row never suppresses: only unconfirmed history, a human can land there', async () => {
+    mockStatus([
+      configuredBot,
+      { openId: 'ou_maybe_human', larkAppId: 'cli_unknown', name: 'Ghost', displayName: 'Ghost', mentionable: true, source: 'introduce' },
+    ]);
+    const escalation = outOfRangeEscalation(appId, 'ou_maybe_human', undefined, fullContext);
+    await expect(escalation.isBotTarget!()).resolves.toBe(false);
+  });
+
+  it('a listing failure resolves to false so the legacy escalation still runs', async () => {
+    vi.spyOn(client, 'listChatBotMembersWithStatus').mockRejectedValue(new Error('scope missing'));
+    const escalation = outOfRangeEscalation(appId, 'ou_peer_bot', undefined, fullContext);
+    await expect(escalation.isBotTarget!()).resolves.toBe(false);
+  });
+
+  it('keeps isBotTarget absent for p2p and context-less escalations', () => {
+    expect(outOfRangeEscalation(appId, 'ou_human', undefined, { ...fullContext, chatType: 'p2p' }).isBotTarget).toBeUndefined();
+    expect(outOfRangeEscalation(appId, 'ou_human', undefined, undefined).isBotTarget).toBeUndefined();
+  });
+});
+
 describe('outOfRangeEscalation', () => {
   it('shares concurrent admin notices and sends again after one hour', async () => {
     let finish!: (id: string) => void;

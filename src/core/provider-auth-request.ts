@@ -301,13 +301,17 @@ export async function deliverProviderLink(
       // A delivery that outlived its claim must not overwrite a newer attempt.
       // dm_failed is also used for unknown post-write outcomes, so it never
       // proves that releasing the claim would be safe.
-      recent.set(key, { at, status: delivery === 'out_of_range' || delivery === 'content_rejected' ? delivery : delivery === 'dm_failed' ? 'undeliverable' : 'pending' });
+      recent.set(key, { at, status: delivery === 'content_rejected' ? 'content_rejected' : delivery === 'out_of_range' || delivery === 'out_of_range_bot' ? 'out_of_range' : delivery === 'dm_failed' ? 'undeliverable' : 'pending' });
     }
     if (provider === 'meego' && link.deliveryId
       && (delivery === 'inline' || delivery === 'dm' || delivery === 'ephemeral' || delivery === 'platform_dm')) {
       deps.meegoLinkDelivered?.(link.deliveryId);
     }
-    switch (delivery) {
+    // A bot target can never authorize (out_of_range_bot): the escalation was
+    // skipped as unactionable noise. Fold it into the out_of_range outcome —
+    // the requester is a bot, so no dedicated provider message is needed.
+    const outcome = delivery === 'out_of_range_bot' ? 'out_of_range' as const : delivery;
+    switch (outcome) {
       case 'inline': return withChannel({ status: 'delivered', delivery, message: t('provider_auth.delivered_inline', vars, locale) });
       case 'dm': return withChannel({ status: 'delivered', delivery, message: t('provider_auth.delivered_dm', vars, locale) });
       case 'ephemeral': return withChannel({ status: 'delivered', delivery, message: t('provider_auth.delivered_ephemeral', vars, locale) });
@@ -315,7 +319,7 @@ export async function deliverProviderLink(
       case 'cancelled_before_write':
       case 'dm_failed': return withChannel({ status: 'undeliverable', delivery: 'dm_failed', message: t('provider_auth.undeliverable', vars, locale) });
       case 'content_rejected':
-      case 'out_of_range': return withChannel({ status: 'undeliverable', delivery, message: t(`provider_auth.${delivery}`, vars, locale) });
+      case 'out_of_range': return withChannel({ status: 'undeliverable', delivery, message: t(`provider_auth.${outcome}`, vars, locale) });
     }
   };
   const inflight = run();

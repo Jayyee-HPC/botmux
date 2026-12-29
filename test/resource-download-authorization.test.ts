@@ -273,6 +273,24 @@ describe('resource download authorization', () => {
     expect(grant.poll).toHaveBeenCalledOnce();
   });
 
+  it('a bot target stays silent end to end: no group notice, claim released for the next round', async () => {
+    vi.spyOn(authEscalation, 'outOfRangeEscalation').mockReturnValue({
+      botName: 'Resource Bot', notifyAdmins: vi.fn(async () => true), isBotTarget: async () => true,
+    } as any);
+    vi.mocked(larkClient.sendUserMessage).mockRejectedValue(
+      new LarkApiError('outside availability (code: 230013)', 230013),
+    );
+    const publicReply = vi.fn(async () => 'om_public');
+    const group = input({ privateChat: false, replyText: publicReply });
+    await expect(offerResourceDownloadAuthorization(group)).resolves.toBe('cancelled');
+    expect(publicReply).not.toHaveBeenCalled();
+    expect(larkClient.sendEphemeralCard).not.toHaveBeenCalled();
+    // The claim was released: a second bot round mints a fresh grant instead
+    // of staying throttled by the first one.
+    await expect(offerResourceDownloadAuthorization(group)).resolves.toBe('cancelled');
+    expect(tokens.requestUserAuthorization).toHaveBeenCalledTimes(2);
+  });
+
   it('passes message anchors and resource scopes into the admin escalation context', async () => {
     const factory = vi.spyOn(authEscalation, 'outOfRangeEscalation').mockReturnValue({
       botName: 'Resource Bot',

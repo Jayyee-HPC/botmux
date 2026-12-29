@@ -33,7 +33,7 @@ import {
   LARK_CODE_USER_OUT_OF_AVAILABILITY,
 } from '../im/lark/lark-errors.js';
 
-export type AuthLinkDelivery = 'inline' | 'dm' | 'platform_dm' | 'ephemeral' | 'dm_failed' | 'content_rejected' | 'out_of_range' | 'cancelled_before_write';
+export type AuthLinkDelivery = 'inline' | 'dm' | 'platform_dm' | 'ephemeral' | 'dm_failed' | 'content_rejected' | 'out_of_range' | 'out_of_range_bot' | 'cancelled_before_write';
 
 /** A queued egress fence refused before any provider write. Other errors
  * may follow provider acceptance and must retain the delivery claim. */
@@ -61,6 +61,12 @@ export interface OutOfRangeEscalation {
   relayViaPlatform?: (text: string) => Promise<'sent' | 'undeliverable' | 'unavailable'>;
   /** Ask the bot's admins to add the person; true when at least one admin was told. */
   notifyAdmins: () => Promise<boolean>;
+  /** True when the out-of-range person is a bot (chat bot member). Bots can
+   *  never complete OAuth: they cannot be added to the app's user availability
+   *  and cannot click an authorization link, so the whole out-of-range
+   *  escalation is dead weight for them. Best-effort: when the check itself
+   *  fails, treat the person as a human and keep the legacy escalation. */
+  isBotTarget?: () => Promise<boolean>;
 }
 
 export interface AuthLinkDeliveryInput {
@@ -166,6 +172,18 @@ export async function deliverAuthLink(input: AuthLinkDeliveryInput): Promise<Aut
     }
     if (direct === 'cancelled') return 'cancelled_before_write';
     if (extractLarkBusinessCode(lastError) === LARK_CODE_USER_OUT_OF_AVAILABILITY) outOfRange = input.outOfRange?.();
+    // Bot senders can never complete OAuth: they cannot join the app's user
+    // availability and cannot click an authorization link, so every remaining
+    // delivery attempt (platform relay, ephemeral card, the admin notice and
+    // the in-group notice) is unactionable noise for a bot target. Skip them
+    // all and keep a log line — but never past an uncertain write: an unknown
+    // prior outcome must keep the claim-retaining dm_failed path, not a clean
+    // bot shortcut. Best-effort: a failed bot check keeps the legacy
+    // escalation for the person.
+    if (outOfRange && !uncertainOutcome && await outOfRange.isBotTarget?.().catch(() => false)) {
+      logger.info(`[auth-link] Out-of-range target ${openId} is a bot; skipping the availability escalation (bots cannot authorize).`);
+      return 'out_of_range_bot';
+    }
     const relay = outOfRange?.relayViaPlatform;
     if (relay) {
       const relayed = await attempt(async () => {

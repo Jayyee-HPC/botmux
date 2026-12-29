@@ -191,6 +191,14 @@ export async function offerResourceDownloadAuthorization(
         },
       });
       if (DELIVERED.has(result.delivery)) return 'delivered';
+      if (result.delivery === 'out_of_range_bot') {
+        // A bot target can never authorize: the delivery layer already
+        // skipped every notice. Release the claim (no grant was minted) and
+        // stay silent — 'unavailable' would make the caller tell the chat to
+        // run /login, which is addressed to a bot.
+        clearClaim(key, claim);
+        return 'cancelled';
+      }
       if (result.delivery === 'dm_failed') {
         // A response lost after provider acceptance is indistinguishable from a
         // refusal before any write. Keep the short claim rather than duplicate a
