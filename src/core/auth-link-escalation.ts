@@ -69,6 +69,13 @@ export interface OutOfRangeContext {
   /** Source chat (`oc_...`); builds the "open chat" AppLink. */
   chatId?: string;
   chatType?: 'p2p' | 'group' | string;
+  /** Event-level truth about the authorizing person: the triggering message's
+   *  sender type. Foreign-app bots (bots of other daemons) never appear in the
+   *  configured member rows, so the member-listing fallback cannot catch them;
+   *  this field is what makes cross-app bot senders suppressible. `true` =
+   *  sender is a bot, `false` = sender is a human; undefined keeps the
+   *  member-listing fallback. */
+  personIsBot?: boolean;
   /** Chat display name; callers may pass a name they already hold. */
   chatName?: string;
   /** Message that triggered the authorization (`om_...`). */
@@ -159,6 +166,8 @@ function sanitizeScopes(value: readonly string[] | undefined): string[] {
 export interface SanitizedOutOfRangeContext {
   chatId?: string;
   isP2p: boolean;
+  /** Parsed sender type of the triggering message, when the caller knows it. */
+  personIsBot?: boolean;
   chatName?: string;
   messageId?: string;
   rootMessageId?: string;
@@ -181,6 +190,7 @@ export function sanitizeOutOfRangeContext(input?: OutOfRangeContext): SanitizedO
   return {
     ...(chatId ? { chatId } : {}),
     isP2p: input.chatType === 'p2p',
+    ...(input.personIsBot !== undefined ? { personIsBot: input.personIsBot } : {}),
     ...(chatName ? { chatName } : {}),
     ...(messageId ? { messageId } : {}),
     ...(rootMessageId ? { rootMessageId } : {}),
@@ -424,15 +434,17 @@ export function outOfRangeEscalation(
   const sanitizedContext = sanitizeOutOfRangeContext(context);
   return {
     botName,
-    // A group's CONFIGURED bot members are the only reliable "this open_id is
-    // a bot" signal: those rows come from our own registered bot apps (chat
-    // membership verified per app), so a human can never appear there. The
-    // merged list also carries observed/introduce entries whose identity may
-    // be unconfirmed — a human misfiled there must keep the legacy
-    // escalation — so only source==='configured' rows can suppress. Kept
-    // absent for p2p and when no chat context survives sanitizing; any
-    // listing failure resolves to false (legacy escalation still runs).
-    ...(sanitizedContext.chatId && !sanitizedContext.isP2p ? {
+    // Event-level sender truth wins: the merged member listing only knows this
+    // daemon's configured apps — foreign-app bots (other daemons' bots, the
+    // actual noisy senders in a bot fleet) land in observed rows a configured-only
+    // match can never hit. personIsBot true/false is the parsed sender type of
+    // the triggering message; undefined falls back to the strict configured-
+    // member check below, where only our own registered bots (source
+    // 'configured') can suppress — humans misfiled into observed rows keep the
+    // legacy escalation.
+    ...(sanitizedContext.personIsBot !== undefined ? {
+      isBotTarget: async () => sanitizedContext.personIsBot === true,
+    } : sanitizedContext.chatId && !sanitizedContext.isP2p ? {
       isBotTarget: async () => {
         try {
           const { members } = await listChatBotMembersWithStatus(larkAppId, sanitizedContext.chatId!);

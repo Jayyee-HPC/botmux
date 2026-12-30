@@ -29,6 +29,10 @@ export interface ResourceDownloadAuthorizationInput {
   replyText: (text: string) => Promise<unknown>;
   replyCard: (cardJson: string, beforeWrite: () => void | Promise<void>) => Promise<string>;
   isCurrent?: () => boolean;
+  /** Parsed sender type of the triggering message: `true` when the attachment
+   *  sender is a bot (cross-app fleet bots included). Bot senders can never
+   *  authorize, so the whole out-of-range escalation is skipped for them. */
+  senderIsBot?: boolean;
 }
 
 interface AuthorizationClaim {
@@ -179,6 +183,7 @@ export async function offerResourceDownloadAuthorization(
         outOfRange: () => outOfRangeEscalation(cfg.larkAppId, senderOpenId, isCurrent, {
           chatId: input.chatId,
           chatType: input.privateChat ? 'p2p' : 'group',
+          ...(input.senderIsBot !== undefined ? { personIsBot: input.senderIsBot } : {}),
           ...(input.messageId ? { messageId: input.messageId } : {}),
           ...(input.rootMessageId ? { rootMessageId: input.rootMessageId } : {}),
           ...(input.threadId ? { threadId: input.threadId } : {}),

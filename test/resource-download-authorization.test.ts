@@ -273,6 +273,46 @@ describe('resource download authorization', () => {
     expect(grant.poll).toHaveBeenCalledOnce();
   });
 
+  it('a cross-app bot sender (senderIsBot) is silent without consulting the member listing', async () => {
+    const factory = vi.spyOn(authEscalation, 'outOfRangeEscalation').mockImplementation(
+      (larkAppId: string, openId: string, isCurrent: unknown, context: unknown) => {
+        const personIsBot = (context as { personIsBot?: boolean }).personIsBot;
+        return {
+          botName: 'Resource Bot', notifyAdmins: vi.fn(async () => true),
+          ...(personIsBot !== undefined ? { isBotTarget: async () => personIsBot === true } : {}),
+        } as any;
+      },
+    );
+    vi.mocked(larkClient.sendUserMessage).mockRejectedValue(
+      new LarkApiError('outside availability (code: 230013)', 230013),
+    );
+    const publicReply = vi.fn(async () => 'om_public');
+    const group = input({ privateChat: false, replyText: publicReply, senderIsBot: true });
+    await expect(offerResourceDownloadAuthorization(group)).resolves.toBe('cancelled');
+    expect(publicReply).not.toHaveBeenCalled();
+    expect(factory).toHaveBeenCalledTimes(1);
+    expect((factory.mock.calls[0]![3] as { personIsBot?: boolean }).personIsBot).toBe(true);
+    factory.mockRestore();
+  });
+
+  it('a human sender (senderIsBot false) keeps the full legacy escalation', async () => {
+    const notifyAdmins = vi.fn(async () => true);
+    vi.spyOn(authEscalation, 'outOfRangeEscalation').mockReturnValue({
+      botName: 'Resource Bot', notifyAdmins, isBotTarget: async () => false,
+    } as any);
+    vi.mocked(larkClient.sendUserMessage).mockRejectedValue(
+      new LarkApiError('outside availability (code: 230013)', 230013),
+    );
+    vi.mocked(larkClient.sendEphemeralCard).mockRejectedValue(
+      new LarkApiError('not a group (code: 18053)', 18053),
+    );
+    const publicReply = vi.fn(async () => 'om_public');
+    await expect(offerResourceDownloadAuthorization(input({
+      privateChat: false, replyText: publicReply, senderIsBot: false,
+    }))).resolves.toBe('unavailable');
+    expect(notifyAdmins).toHaveBeenCalledTimes(1);
+  });
+
   it('a bot target stays silent end to end: no group notice, claim released for the next round', async () => {
     vi.spyOn(authEscalation, 'outOfRangeEscalation').mockReturnValue({
       botName: 'Resource Bot', notifyAdmins: vi.fn(async () => true), isBotTarget: async () => true,

@@ -875,6 +875,8 @@ async function offerDaemonResourceDownloadAuthorization(input: {
   silentMessageListener: boolean;
   kind: ResourceDownloadAuthorizationKind;
   isCurrent?: () => boolean;
+  /** Parsed sender type of the triggering message; bots can never authorize. */
+  senderIsBot?: boolean;
 }): Promise<ResourceDownloadAuthorizationStatus> {
   if (resourceAuthReplySuppressed(input.appId, input.anchor, input.silentMessageListener)) return 'cancelled';
   try {
@@ -884,6 +886,7 @@ async function offerDaemonResourceDownloadAuthorization(input: {
       chatId: input.chatId,
       privateChat: input.privateChat,
       kind: input.kind,
+      ...(input.senderIsBot !== undefined ? { senderIsBot: input.senderIsBot } : {}),
       ...(input.messageId ? { messageId: input.messageId } : {}),
       ...(input.rootMessageId ? { rootMessageId: input.rootMessageId } : {}),
       ...(input.threadId ? { threadId: input.threadId } : {}),
@@ -33219,9 +33222,10 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     logger.debug(`[message-listener] silent task kept audio notice local: ${text}`);
     return Promise.resolve('');
   };
-  const newTopicAudioAuthorization = (senderOpenId?: string) => offerDaemonResourceDownloadAuthorization({
+  const newTopicAudioAuthorization = (senderOpenId?: string, senderIsBot?: boolean) => offerDaemonResourceDownloadAuthorization({
     appId: larkAppId,
     senderOpenId,
+    ...(senderIsBot !== undefined ? { senderIsBot } : {}),
     chatId,
     privateChat: chatType === 'p2p',
     anchor,
@@ -33276,7 +33280,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       // A silent listener task keeps transcription progress and failures out of the source group.
       newTopicAudioReply,
       parsed.senderId,
-      { requestAuthorization: () => newTopicAudioAuthorization(parsed.senderId) },
+      { requestAuthorization: () => newTopicAudioAuthorization(parsed.senderId, parsed.senderType === 'bot') },
     );
     if (audioOutcome.kind === 'transcribed') {
       parsed.content = audioOutcome.text;
@@ -33741,6 +33745,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     const authorization = await offerDaemonResourceDownloadAuthorization({
       appId: larkAppId,
       senderOpenId,
+      ...(parsed.senderType === 'bot' ? { senderIsBot: true } : {}),
       chatId,
       privateChat: chatType === 'p2p',
       anchor,
@@ -36240,9 +36245,10 @@ async function handleThreadReplyAdmittedInner(
     replyMessage(larkAppId, scope === 'chat' ? ctx.messageId : anchor, text, 'text');
   const threadInboundAuthorizationCurrent = () => crossChatFollowUpIsCurrent(ctx)
     && (effortSessionIsCurrent?.() ?? true);
-  const threadAudioAuthorization = (senderOpenId?: string) => offerDaemonResourceDownloadAuthorization({
+  const threadAudioAuthorization = (senderOpenId?: string, senderIsBot?: boolean) => offerDaemonResourceDownloadAuthorization({
     appId: larkAppId,
     senderOpenId,
+    ...(senderIsBot !== undefined ? { senderIsBot } : {}),
     chatId: ctxChatId,
     privateChat: ctxChatType === 'p2p',
     anchor,
@@ -36346,7 +36352,7 @@ async function handleThreadReplyAdmittedInner(
       parsed.content,
       threadAudioReply,
       parsed.senderId,
-      { requestAuthorization: () => threadAudioAuthorization(parsed.senderId) },
+      { requestAuthorization: () => threadAudioAuthorization(parsed.senderId, parsed.senderType === 'bot') },
     );
     if (audioOutcome.kind === 'transcribed') {
       parsed.content = audioOutcome.text;
@@ -37534,6 +37540,7 @@ async function handleThreadReplyAdmittedInner(
       const authorization = await offerDaemonResourceDownloadAuthorization({
         appId: effectiveAppId,
         senderOpenId: inboundSenderOpenId,
+        ...(parsed.senderType === 'bot' ? { senderIsBot: true } : {}),
         chatId: ctxChatId ?? data?.message?.chat_id ?? '',
         privateChat: (ctxChatType ?? data?.message?.chat_type) === 'p2p',
         anchor,

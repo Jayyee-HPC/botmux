@@ -89,6 +89,20 @@ describe('outOfRangeEscalation: bot-target detection wiring', () => {
     await expect(escalation.isBotTarget!()).resolves.toBe(false);
   });
 
+  it('personIsBot true decides without any member listing, even without a chat', async () => {
+    const listing = vi.spyOn(client, 'listChatBotMembersWithStatus');
+    const escalation = outOfRangeEscalation(appId, 'ou_foreign_bot', undefined, { ...fullContext, chatId: undefined, personIsBot: true });
+    await expect(escalation.isBotTarget!()).resolves.toBe(true);
+    expect(listing).not.toHaveBeenCalled();
+  });
+
+  it('personIsBot false keeps the human escalation even when the member listing would match', async () => {
+    const listing = vi.spyOn(client, 'listChatBotMembersWithStatus');
+    const escalation = outOfRangeEscalation(appId, 'ou_peer_bot', undefined, { ...fullContext, personIsBot: false });
+    await expect(escalation.isBotTarget!()).resolves.toBe(false);
+    expect(listing).not.toHaveBeenCalled();
+  });
+
   it('keeps isBotTarget absent for p2p and context-less escalations', () => {
     expect(outOfRangeEscalation(appId, 'ou_human', undefined, { ...fullContext, chatType: 'p2p' }).isBotTarget).toBeUndefined();
     expect(outOfRangeEscalation(appId, 'ou_human', undefined, undefined).isBotTarget).toBeUndefined();
